@@ -808,17 +808,21 @@ internal static class KbdHaptic
     // ---- modern look (SaySo palette; follows the Windows light/dark app setting) ----
     private static class Pal
     {
-        public static bool Light
+        private static bool _light = ReadLight();
+        public static bool Light { get { return _light; } }
+        public static void Refresh() { _light = ReadLight(); }
+        private static bool ReadLight()
         {
-            get { try { return (int)(Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", 0) ?? 0) == 1; } catch { return false; } }
+            try { return (int)(Registry.GetValue(@"HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize", "AppsUseLightTheme", 0) ?? 0) == 1; }
+            catch { return false; }
         }
         private static Color H(string s) { return ColorTranslator.FromHtml(s); }
-        public static Color Bg { get { return Light ? H("#F7F7F8") : H("#202024"); } }
-        public static Color Fg { get { return Light ? H("#1B1B1F") : H("#F3F3F5"); } }
-        public static Color Sub { get { return Light ? H("#6B6B73") : H("#A4A4AE"); } }
-        public static Color Card { get { return Light ? H("#FFFFFF") : H("#2E2E35"); } }
-        public static Color Border { get { return Light ? H("#E3E3E8") : H("#38383F"); } }
-        public static Color Ghost { get { return Light ? H("#E8E8ED") : H("#34343B"); } }
+        public static Color Bg { get { return _light ? H("#F7F7F8") : H("#202024"); } }
+        public static Color Fg { get { return _light ? H("#1B1B1F") : H("#F3F3F5"); } }
+        public static Color Sub { get { return _light ? H("#6B6B73") : H("#A4A4AE"); } }
+        public static Color Card { get { return _light ? H("#FFFFFF") : H("#2E2E35"); } }
+        public static Color Border { get { return _light ? H("#E3E3E8") : H("#38383F"); } }
+        public static Color Ghost { get { return _light ? H("#E8E8ED") : H("#34343B"); } }
         public static Color Accent { get { return H("#3E7BFA"); } }
         public static Color Blend(Color a, Color b, float t)
         { return Color.FromArgb((int)(a.R + (b.R - a.R) * t), (int)(a.G + (b.G - a.G) * t), (int)(a.B + (b.B - a.B) * t)); }
@@ -965,19 +969,31 @@ internal static class KbdHaptic
             Build();
             DragMove(this);
             SystemEvents.DisplaySettingsChanged += OnDisplayChanged;
+            SystemEvents.UserPreferenceChanged += OnThemeChanged;
         }
 
         private void OnDisplayChanged(object sender, EventArgs e)
         {
             if (IsDisposed) return;
-            if (InvokeRequired) { BeginInvoke(new Action(() => OnDisplayChanged(sender, e))); return; }
+            if (IsHandleCreated && InvokeRequired) { BeginInvoke(new Action(() => OnDisplayChanged(sender, e))); return; }
             Build();
             if (Visible) Recenter();
         }
 
+        private void OnThemeChanged(object sender, UserPreferenceChangedEventArgs e)
+        {
+            if (IsDisposed) return;
+            if (IsHandleCreated && InvokeRequired) { BeginInvoke(new Action(() => OnThemeChanged(sender, e))); return; }
+            Build();
+        }
+
         protected override void Dispose(bool disposing)
         {
-            if (disposing) SystemEvents.DisplaySettingsChanged -= OnDisplayChanged;
+            if (disposing)
+            {
+                SystemEvents.DisplaySettingsChanged -= OnDisplayChanged;
+                SystemEvents.UserPreferenceChanged -= OnThemeChanged;
+            }
             base.Dispose(disposing);
         }
 
@@ -996,14 +1012,17 @@ internal static class KbdHaptic
         // Two columns of 400 like SaySo's 900-wide window; one column when that does not fit (portrait).
         private void Build()
         {
+            Pal.Refresh();
             int availDip = ForcedAvailDip > 0 ? ForcedAvailDip : (int)(WorkArea().Width / _s);
             bool two = availDip >= 900;
             int colDip = two ? 400 : Math.Min(420, availDip - 2 * 22 - 24);
-            if (_builtFor == (two ? 2 : 1) * 10000 + colDip) return;
-            _builtFor = (two ? 2 : 1) * 10000 + colDip;
+            int key = ((two ? 2 : 1) * 10000 + colDip) * 2 + (Pal.Light ? 1 : 0);
+            if (_builtFor == key) return;
+            _builtFor = key;
 
             string typed = _testBox != null ? _testBox.Text : "";
             SuspendLayout();
+            BackColor = Pal.Bg;
             var old = new Control[Controls.Count]; Controls.CopyTo(old, 0);
             foreach (Control c in old) { Controls.Remove(c); c.Dispose(); }
 
