@@ -424,46 +424,75 @@ internal static class KbdHaptic
 
     // Poll the gamepad: map A/B/X/Y to Explorer actions, but only while a file
     // Explorer window is foreground. XInput is read only when Explorer is in front,
-    // so idle CPU stays ~0. Each action fires on the button's rising edge and gives
-    // the same vibration pulse as a keyboard tap.
+    // so idle CPU stays ~0 (polling drops to 80 ms outside Explorer). On focus entry,
+    // any already-held buttons are latched into `prev` and a short grace period guards
+    // against stray presses when a launcher or game closes onto Explorer.
     private static void PollLoop()
     {
+        const long FocusGraceMs = 250;
         ushort prev = 0;
+        IntPtr lastHwnd = IntPtr.Zero;
+        long enteredAt = 0;
         var sb = new System.Text.StringBuilder(64);
         while (true)
         {
+            int sleepMs = 80;
             try
             {
-                if (_gamepadButtonsInExplorer && IsExplorerForeground(sb))
+                IntPtr fg = _gamepadButtonsInExplorer ? GetForegroundExplorer(sb) : IntPtr.Zero;
+                if (fg != IntPtr.Zero)
                 {
                     XINPUT_STATE st;
                     if (XInputGetState((uint)_controllerIndex, out st) == 0)
                     {
+                        sleepMs = 20;
                         ushort now = st.Gamepad.wButtons;
-                        ushort pressed = (ushort)(now & ~prev); // newly pressed this tick
-                        if ((pressed & XINPUT_GAMEPAD_A) != 0) { Tap(VK_RETURN); Pulse(); }           // открыть
-                        if ((pressed & XINPUT_GAMEPAD_Y) != 0) { TapWith(VK_MENU, VK_UP); Pulse(); }   // уровень вверх
-                        if ((pressed & XINPUT_GAMEPAD_B) != 0) { Tap(VK_BACK); Pulse(); }               // назад
-                        if ((pressed & XINPUT_GAMEPAD_X) != 0) { Tap(VK_APPS); Pulse(); }              // контекстное меню
-                        prev = now;
+                        long tick = _clock.ElapsedMilliseconds;
+                        if (fg != lastHwnd)
+                        {
+                            lastHwnd = fg;
+                            enteredAt = tick;
+                            prev = now;
+                        }
+                        else if (tick - enteredAt < FocusGraceMs)
+                        {
+                            prev = now;
+                        }
+                        else
+                        {
+                            ushort pressed = (ushort)(now & ~prev); // newly pressed this tick
+                            if ((pressed & XINPUT_GAMEPAD_A) != 0) { Tap(VK_RETURN); Pulse(); }           // открыть
+                            if ((pressed & XINPUT_GAMEPAD_Y) != 0) { TapWith(VK_MENU, VK_UP); Pulse(); }   // уровень вверх
+                            if ((pressed & XINPUT_GAMEPAD_B) != 0) { Tap(VK_BACK); Pulse(); }               // назад
+                            if ((pressed & XINPUT_GAMEPAD_X) != 0) { Tap(VK_APPS); Pulse(); }              // контекстное меню
+                            prev = now;
+                        }
                     }
-                    else prev = 0;
+                    else
+                    {
+                        lastHwnd = IntPtr.Zero;
+                        prev = 0;
+                    }
                 }
-                else prev = 0;
+                else
+                {
+                    lastHwnd = IntPtr.Zero;
+                    prev = 0;
+                }
             }
             catch { }
-            Thread.Sleep(20);
+            Thread.Sleep(sleepMs);
         }
     }
 
-    private static bool IsExplorerForeground(System.Text.StringBuilder sb)
+    private static IntPtr GetForegroundExplorer(System.Text.StringBuilder sb)
     {
         IntPtr h = GetForegroundWindow();
-        if (h == IntPtr.Zero) return false;
+        if (h == IntPtr.Zero) return IntPtr.Zero;
         sb.Length = 0;
         GetClassName(h, sb, sb.Capacity);
         // File Explorer windows use CabinetWClass; the desktop (Progman/WorkerW) is excluded.
-        return sb.ToString() == "CabinetWClass";
+        return sb.ToString() == "CabinetWClass" ? h : IntPtr.Zero;
     }
 
     // Read the Simple Device Orientation sensor (WinRT, via reflection so the in-box
