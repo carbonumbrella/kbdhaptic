@@ -45,6 +45,8 @@ internal static class KbdHaptic
     private static bool _enabled = true;
     private static bool _gamepadButtonsInExplorer = true; // A/B/X/Y actions while an Explorer window is active
     private static bool _debug = false;
+    private static string _lang = "auto";
+    internal static event Action LanguageChanged;
 
     // Auto-rotate: this Claw's sensor exposes only a Simple Device Orientation sensor
     // (no accelerometer/fusion sensor), so Windows' own screen auto-rotation never
@@ -202,8 +204,13 @@ internal static class KbdHaptic
         var cmd = Environment.GetCommandLineArgs();
         if (cmd.Length >= 3 && cmd[1] == "--layoutshot")
         {
-            int forced; // optional 3rd arg: screen width in DIP (e.g. 690 = the Claw in portrait at 175%)
-            if (cmd.Length >= 4 && int.TryParse(cmd[3], out forced)) SettingsForm.ForcedAvailDip = forced;
+            for (int i = 3; i < cmd.Length; i++)
+            {
+                int forced;
+                if (int.TryParse(cmd[i], out forced)) SettingsForm.ForcedAvailDip = forced;
+                else if (string.Equals(cmd[i], "ru", StringComparison.OrdinalIgnoreCase) || cmd[i] == "--ru") _lang = "ru";
+                else if (string.Equals(cmd[i], "en", StringComparison.OrdinalIgnoreCase) || cmd[i] == "--en") _lang = "en";
+            }
             try
             {
                 Application.EnableVisualStyles();
@@ -217,16 +224,12 @@ internal static class KbdHaptic
                     f.ShowInTaskbar = false;
                     IntPtr prevFg = GetForegroundWindow();
                     f.Show();
-                    f.Refresh();
-                    for (int i = 0; i < 5; i++) { Application.DoEvents(); Thread.Sleep(50); }
+                    f.Invalidate(true);
+                    f.Update();
+                    for (int i = 0; i < 6; i++) { Application.DoEvents(); Thread.Sleep(40); }
                     using (var bmp = new Bitmap(f.Width, f.Height))
                     {
-                        using (var g = Graphics.FromImage(bmp))
-                        {
-                            IntPtr hdc = g.GetHdc();
-                            PrintWindow(f.Handle, hdc, 2); // PW_RENDERFULLCONTENT
-                            g.ReleaseHdc(hdc);
-                        }
+                        f.DrawToBitmap(bmp, new Rectangle(0, 0, f.Width, f.Height));
                         bmp.Save(cmd[2], System.Drawing.Imaging.ImageFormat.Png);
                     }
                     f.Close();
@@ -637,7 +640,37 @@ internal static class KbdHaptic
                 case "autorotate": _autoRotate = IsTrue(v); break;
                 case "rotatemap": ParseRotateMap(v); break;
                 case "debug": _debug = IsTrue(v); break;
+                case "language": _lang = NormalizeLang(v); break;
             }
+        }
+    }
+
+    private static string NormalizeLang(string v)
+    {
+        if (string.Equals(v, "ru", StringComparison.OrdinalIgnoreCase)) return "ru";
+        if (string.Equals(v, "en", StringComparison.OrdinalIgnoreCase)) return "en";
+        return "auto";
+    }
+
+    private static bool DetectOsRu()
+    {
+        try
+        {
+            CultureInfo.CurrentUICulture.ClearCachedData();
+            return CultureInfo.CurrentUICulture.TwoLetterISOLanguageName.Equals("ru", StringComparison.OrdinalIgnoreCase);
+        }
+        catch { return false; }
+    }
+
+    internal static bool IsRu { get { return _lang == "ru" || (_lang == "auto" && DetectOsRu()); } }
+    private static string T(string ru, string en) { return IsRu ? ru : en; }
+    internal static string LangPref
+    {
+        get { return _lang; }
+        set
+        {
+            _lang = NormalizeLang(value);
+            if (LanguageChanged != null) LanguageChanged();
         }
     }
 
@@ -673,7 +706,8 @@ internal static class KbdHaptic
                 "gamepadButtonsInExplorer=" + (_gamepadButtonsInExplorer ? "true" : "false") + " ; A/B/X/Y actions in Explorer\r\n" +
                 "autoRotate=" + (_autoRotate ? "true" : "false") + "            ; rotate screen from the orientation sensor\r\n" +
                 "rotateMap=" + string.Join(",", Array.ConvertAll(_rotateMap, x => x.ToString())) + "          ; sensor->display orientation map (calibration)\r\n" +
-                "debug=" + (_debug ? "true" : "false") + "                  ; write kbdhaptic.log\r\n");
+                "debug=" + (_debug ? "true" : "false") + "                  ; write kbdhaptic.log\r\n" +
+                "language=" + _lang + "               ; ui language (auto|ru|en)\r\n");
         }
         catch { }
     }
@@ -699,21 +733,32 @@ internal static class KbdHaptic
         private readonly NotifyIcon _icon;
         private SettingsForm _form;
         private readonly Control _ui; // marshals the show signal to the UI thread
+        private readonly ToolStripMenuItem _settingsItem;
         private readonly ToolStripMenuItem _enabledItem;
+        private readonly ToolStripMenuItem _exitItem;
 
         public TrayContext()
         {
-            _enabledItem = new ToolStripMenuItem("Включено", null, (s, e) =>
+            _enabledItem = new ToolStripMenuItem("", null, (s, e) =>
             {
                 Enabled = !Enabled; _enabledItem.Checked = Enabled; SaveConfig();
             });
             _enabledItem.Checked = Enabled;
+            _settingsItem = new ToolStripMenuItem("", null, (s, e) => ShowSettings());
+            _exitItem = new ToolStripMenuItem("", null, (s, e) => ExitApp());
 
             var menu = new ContextMenuStrip();
-            menu.Items.Add(new ToolStripMenuItem("Настройки", null, (s, e) => ShowSettings()));
+            menu.Items.Add(_settingsItem);
             menu.Items.Add(_enabledItem);
             menu.Items.Add(new ToolStripSeparator());
-            menu.Items.Add(new ToolStripMenuItem("Выход", null, (s, e) => ExitApp()));
+            menu.Items.Add(_exitItem);
+            menu.Opening += (s, e) => RefreshTexts();
+            RefreshTexts();
+            LanguageChanged += () =>
+            {
+                if (_ui != null && _ui.IsHandleCreated && _ui.InvokeRequired) _ui.BeginInvoke(new Action(RefreshTexts));
+                else RefreshTexts();
+            };
 
             _icon = new NotifyIcon
             {
@@ -739,6 +784,13 @@ internal static class KbdHaptic
             });
             waiter.IsBackground = true;
             waiter.Start();
+        }
+
+        private void RefreshTexts()
+        {
+            _settingsItem.Text = T("Настройки", "Settings");
+            _enabledItem.Text = T("Включено", "Enabled");
+            _exitItem.Text = T("Выход", "Exit");
         }
 
         private void ShowSettings()
@@ -935,6 +987,69 @@ internal static class KbdHaptic
         }
     }
 
+    private sealed class SegPill : Control
+    {
+        private readonly string[] _labels;
+        private readonly string[] _values;
+        private int _selected;
+        public event Action<string> SelectedChanged;
+
+        public SegPill(string[] labels, string[] values, string current)
+        {
+            _labels = labels;
+            _values = values;
+            for (int i = 0; i < values.Length; i++)
+                if (string.Equals(values[i], current, StringComparison.OrdinalIgnoreCase)) _selected = i;
+            DoubleBuffered = true;
+            TabStop = false;
+            Cursor = Cursors.Hand;
+        }
+
+        protected override void OnMouseDown(MouseEventArgs e)
+        {
+            if (e.Button == MouseButtons.Left && _values.Length > 0)
+            {
+                int idx = Math.Max(0, Math.Min(_values.Length - 1, (int)((long)e.X * _values.Length / Math.Max(1, Width))));
+                if (idx != _selected)
+                {
+                    _selected = idx;
+                    Invalidate();
+                    if (SelectedChanged != null) SelectedChanged(_values[idx]);
+                }
+            }
+            base.OnMouseDown(e);
+        }
+
+        protected override void OnPaint(PaintEventArgs e)
+        {
+            var g = e.Graphics;
+            g.SmoothingMode = System.Drawing.Drawing2D.SmoothingMode.AntiAlias;
+            g.Clear(Parent != null ? Parent.BackColor : Pal.Card);
+            float scale = DeviceDpi / 96f;
+            int pad = Math.Max(2, (int)Math.Round(3 * scale));
+            Color trough = Pal.Light ? Pal.Ghost : Pal.Blend(Pal.Bg, Pal.Card, 0.35f);
+            Color pillBg = Pal.Light ? Pal.Card : Pal.Blend(Pal.Card, Color.White, 0.08f);
+            using (var track = RoundRect(0, 0, Width, Height, 10f * scale))
+            using (var tb = new SolidBrush(trough))
+                g.FillPath(tb, track);
+            int n = Math.Max(1, _labels.Length);
+            float cw = (Width - pad * 2f) / n;
+            for (int i = 0; i < n; i++)
+            {
+                float x = pad + i * cw;
+                var rect = new RectangleF(x + 1f, pad, Math.Max(4f, cw - 2f), Math.Max(4f, Height - pad * 2f));
+                if (i == _selected)
+                {
+                    using (var pill = RoundRect(rect.X, rect.Y, rect.Width, rect.Height, 7.5f * scale))
+                    using (var pb = new SolidBrush(pillBg))
+                        g.FillPath(pb, pill);
+                }
+                TextRenderer.DrawText(g, _labels[i], Font, Rectangle.Round(rect), Pal.Fg,
+                    TextFormatFlags.HorizontalCenter | TextFormatFlags.VerticalCenter | TextFormatFlags.NoPadding);
+            }
+        }
+    }
+
     // Settings window in the SaySo style: same margins (22), section labels (12 px semibold, Sub), cards (radius 14,
     // no border, rows split by 1 px lines), fonts and palette. Two columns when the screen is wide enough, one
     // column in portrait; rebuilt on rotation (DisplaySettingsChanged) and every time it is shown.
@@ -985,6 +1100,8 @@ internal static class KbdHaptic
             if (IsDisposed) return;
             if (IsHandleCreated && InvokeRequired) { BeginInvoke(new Action(() => OnThemeChanged(sender, e))); return; }
             Build();
+            if ((e.Category == UserPreferenceCategory.Locale || _lang == "auto") && LanguageChanged != null)
+                LanguageChanged();
         }
 
         protected override void Dispose(bool disposing)
@@ -1016,7 +1133,8 @@ internal static class KbdHaptic
             int availDip = ForcedAvailDip > 0 ? ForcedAvailDip : (int)(WorkArea().Width / _s);
             bool two = availDip >= 900;
             int colDip = two ? 400 : Math.Min(420, availDip - 2 * 22 - 24);
-            int key = ((two ? 2 : 1) * 10000 + colDip) * 2 + (Pal.Light ? 1 : 0);
+            bool ru = IsRu;
+            int key = (((two ? 2 : 1) * 10000 + colDip) * 2 + (Pal.Light ? 1 : 0)) * 2 + (ru ? 1 : 0);
             if (_builtFor == key) return;
             _builtFor = key;
 
@@ -1039,49 +1157,79 @@ internal static class KbdHaptic
             int xA = PAD, xB = two ? PAD + colW + GAP : PAD;
 
             // column A: vibration + test
-            int y = Section("ВИБРАЦИЯ", xA, top, colW);
+            int y = Section(T("ВИБРАЦИЯ", "VIBRATION"), xA, top, colW);
             var vib = new CardPanel { Left = xA, Top = y, Width = colW, BackColor = Pal.Card };
             int iy = S(4);
-            iy = AddSlider(vib, "Малый мотор", 0, 100, ClickIntensity, iy, v => { ClickIntensity = v; SaveConfig(); });
+            iy = AddSlider(vib, T("Малый мотор", "Small motor"), 0, 100, ClickIntensity, iy, v => { ClickIntensity = v; SaveConfig(); });
             iy = Separator(vib, iy);
-            iy = AddSlider(vib, "Большой мотор", 0, 100, BassIntensity, iy, v => { BassIntensity = v; SaveConfig(); });
+            iy = AddSlider(vib, T("Большой мотор", "Large motor"), 0, 100, BassIntensity, iy, v => { BassIntensity = v; SaveConfig(); });
             iy = Separator(vib, iy);
-            iy = AddSlider(vib, "Длина импульса, мс", 12, 40, PulseMs, iy, v => { PulseMs = v; SaveConfig(); });
+            iy = AddSlider(vib, T("Длина импульса, мс", "Pulse length, ms"), 12, 40, PulseMs, iy, v => { PulseMs = v; SaveConfig(); });
             vib.Height = iy + S(4);
             Controls.Add(vib);
             y = vib.Bottom;
 
-            y = Section("ПРОВЕРКА", xA, y, colW);
+            y = Section(T("ПРОВЕРКА", "TEST"), xA, y, colW);
             var tst = new CardPanel { Left = xA, Top = y, Width = colW, BackColor = Pal.Card };
-            var test = new FlatButton { Text = "Тест импульса", Back = Pal.Accent, Fore = Color.White, Left = S(14), Top = S(14), Width = colW - S(28), Height = S(36), Font = _bold };
+            var test = new FlatButton { Text = T("Тест импульса", "Test pulse"), Back = Pal.Accent, Fore = Color.White, Left = S(14), Top = S(14), Width = colW - S(28), Height = S(36), Font = _bold };
             test.Click += (s, e) => Pulse();
             tst.Controls.Add(test);
             NewField(tst, S(14), S(14) + S(36) + S(8), colW - S(28), S(36), out _testBox);
             _testBox.Text = typed;
-            _testBox.HandleCreated += (s, e) => SendMessage(_testBox.Handle, EM_SETCUEBANNER, (IntPtr)1, "Печатайте для проверки");
+            string cue = T("Печатайте для проверки", "Type here to test");
+            _testBox.HandleCreated += (s, e) => SendMessage(_testBox.Handle, EM_SETCUEBANNER, (IntPtr)1, cue);
             tst.Height = S(14) + S(36) + S(8) + S(36) + S(14);
             Controls.Add(tst);
             int bottomA = tst.Bottom;
 
-            // column B (below A in one column): explorer + screen
+            // column B (below A in one column): explorer + screen + language
             y = two ? top : bottomA;
-            y = Section("ПРОВОДНИК", xB, y, colW);
+            y = Section(T("ПРОВОДНИК", "EXPLORER"), xB, y, colW);
             var exp = new CardPanel { Left = xB, Top = y, Width = colW, BackColor = Pal.Card };
-            exp.Height = AddToggleRow(exp, S(4), "Кнопки геймпада в Проводнике", "A открыть, B назад, Y на уровень вверх, X контекстное меню",
+            exp.Height = AddToggleRow(exp, S(4), T("Кнопки геймпада в Проводнике", "Gamepad buttons in Explorer"),
+                T("A открыть, B назад, Y на уровень вверх, X контекстное меню", "A open, B back, Y up a level, X context menu"),
                 GamepadButtonsInExplorer, true, v => { GamepadButtonsInExplorer = v; SaveConfig(); }) + S(4);
             Controls.Add(exp);
             y = exp.Bottom;
 
             bool rotProv = AutoRotateProvisioned;
-            y = Section("ЭКРАН", xB, y, colW);
+            y = Section(T("ЭКРАН", "SCREEN"), xB, y, colW);
             var scr = new CardPanel { Left = xB, Top = y, Width = colW, BackColor = Pal.Card };
-            scr.Height = AddToggleRow(scr, S(4), "Автоповорот экрана",
-                rotProv ? "Поворачивает экран по датчику ориентации. Блокировка поворота в Windows тоже работает"
-                        : "Сначала нужен Enable-AutoRotate.reg из папки программы и перезагрузка",
+            scr.Height = AddToggleRow(scr, S(4), T("Автоповорот экрана", "Screen auto-rotation"),
+                rotProv ? T("Поворачивает экран по датчику ориентации. Блокировка поворота в Windows тоже работает", "Rotates the screen from the orientation sensor. Windows Rotation Lock also applies")
+                        : T("Сначала нужен Enable-AutoRotate.reg из папки программы и перезагрузка", "Requires Enable-AutoRotate.reg from the app folder and a reboot first"),
                 AutoRotate && rotProv, rotProv, v => { AutoRotate = v; SaveConfig(); }) + S(4);
             Controls.Add(scr);
+            y = scr.Bottom;
 
-            ClientSize = new Size(W, Math.Max(bottomA, scr.Bottom) + S(20));
+            y = Section(T("ЯЗЫК", "LANGUAGE"), xB, y, colW);
+            var lng = new CardPanel { Left = xB, Top = y, Width = colW, BackColor = Pal.Card };
+            int pillW = S(168), pillH = S(34), rowPad = S(12);
+            var lngLbl = new Label { Text = T("Язык интерфейса", "Language"), Left = S(14), Top = rowPad, AutoSize = true, ForeColor = Pal.Fg, BackColor = Pal.Card, Font = _bold };
+            int rowH = Math.Max(pillH + rowPad * 2, lngLbl.PreferredHeight + rowPad * 2);
+            lngLbl.Top = (rowH - lngLbl.PreferredHeight) / 2;
+            var pill = new SegPill(new[] { T("Авто", "Auto"), "RU", "EN" }, new[] { "auto", "ru", "en" }, LangPref)
+            {
+                Left = colW - S(14) - pillW,
+                Top = (rowH - pillH) / 2,
+                Width = pillW,
+                Height = pillH,
+                Font = _bold,
+                BackColor = Pal.Card
+            };
+            pill.SelectedChanged += v =>
+            {
+                LangPref = v;
+                SaveConfig();
+                Build();
+                if (Visible && Location.X > -30000) Recenter();
+            };
+            lng.Controls.Add(lngLbl);
+            lng.Controls.Add(pill);
+            lng.Height = rowH;
+            Controls.Add(lng);
+
+            ClientSize = new Size(W, Math.Max(bottomA, lng.Bottom) + S(20));
             ResumeLayout();
             Invalidate(true);
         }

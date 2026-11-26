@@ -70,5 +70,5 @@ echo Skipped. You can run Enable-AutoRotate.reg later to enable it.
 echo.
 echo Done. kbdhaptic is running in the tray and will start at logon.
 echo (Your kbdhaptic.ini settings were kept.)
-echo Open its settings from the tray icon (double-click).
+echo Open its settings from the tray icon (single click).
 pause
