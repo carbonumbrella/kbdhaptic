@@ -23,7 +23,7 @@ if errorlevel 1 (
 )
 
 echo Registering logon autostart ...
-schtasks /Create /TN "kbdhaptic" /TR "\"%DST%\kbdhaptic.exe\"" /SC ONLOGON /RL LIMITED /F >nul
+powershell -NoProfile -Command "$ErrorActionPreference='Stop'; $user=[Security.Principal.WindowsIdentity]::GetCurrent().Name; $action=New-ScheduledTaskAction -Execute (Join-Path $env:DST 'kbdhaptic.exe') -WorkingDirectory $env:DST; $trigger=New-ScheduledTaskTrigger -AtLogOn -User $user; $principal=New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive; $settings=New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero) -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1); Register-ScheduledTask -TaskName kbdhaptic -Action $action -Trigger $trigger -Principal $principal -Settings $settings -Force | Out-Null"
 if errorlevel 1 (
   echo WARNING: could not create the scheduled task. Autostart not set.
 ) else (
@@ -39,7 +39,8 @@ if errorlevel 1 (
 )
 
 echo Starting kbdhaptic ...
-start "" "%DST%\kbdhaptic.exe"
+schtasks /Run /TN "kbdhaptic" >nul 2>&1
+if errorlevel 1 start "" "%DST%\kbdhaptic.exe"
 
 echo.
 echo ------------------------------------------------------------

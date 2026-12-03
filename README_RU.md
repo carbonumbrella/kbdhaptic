@@ -1,6 +1,6 @@
 [English](README.md) | [Русский](README_RU.md)
 
-> **[Скачать архив релиза (ZIP)](https://github.com/carbonumbrella/kbdhaptic/releases/download/v0.9.3/kbdhaptic-0.9.3.zip)** | **[Все релизы и файлы](https://github.com/carbonumbrella/kbdhaptic/releases)**
+> **[Скачать архив релиза (ZIP)](https://github.com/carbonumbrella/kbdhaptic/releases/download/v0.9.4/kbdhaptic-0.9.4.zip)** | **[Все релизы и файлы](https://github.com/carbonumbrella/kbdhaptic/releases)**
 
 # kbdhaptic
 

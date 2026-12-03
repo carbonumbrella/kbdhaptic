@@ -5,10 +5,9 @@
 // the touch keyboard is visible (IFrameworkInputPane), fire a short XInput pulse.
 //
 // Threads:
-//  - UI/STA thread runs the WinForms message loop (tray icon + settings) AND hosts the
-//    keyboard hook (the loop pumps messages, so the hook fires). The hook only dedups
-//    auto-repeat and enqueues; it never calls COM/XInput (that fails inside a hook).
-//  - Worker/STA thread owns IFrameworkInputPane and fires the pulse; motor off by timer.
+//  - UI/STA thread runs the WinForms tray and settings.
+//  - The keyboard hook has its own message loop. It deduplicates repeats and queues taps.
+//  - Worker/STA owns IFrameworkInputPane and starts pulses. MotorLoop ends them.
 //
 // Tray menu: Settings (sliders for click strength, bass, pulse length + Test), Enabled,
 // Exit. Changes apply live and persist to kbdhaptic.ini.
@@ -30,8 +29,8 @@ using Microsoft.Win32;
 
 [assembly: AssemblyTitle("kbdhaptic")]
 [assembly: AssemblyProduct("kbdhaptic")]
-[assembly: AssemblyVersion("0.9.3.0")]
-[assembly: AssemblyFileVersion("0.9.3.0")]
+[assembly: AssemblyVersion("0.9.4.0")]
+[assembly: AssemblyFileVersion("0.9.4.0")]
 
 internal static class KbdHaptic
 {
@@ -174,16 +173,25 @@ internal static class KbdHaptic
     // ---- state ----
     private static HookProc _proc;
     private static IntPtr _hook = IntPtr.Zero;
+    private static long _lastHookActivity; // accessed on the hook thread
+    private const int HookRefreshMs = 30000;
+    private const uint WM_TIMER = 0x0113;
+
+    [DllImport("user32.dll", SetLastError = true)]
+    private static extern UIntPtr SetTimer(IntPtr window, UIntPtr id, uint interval, IntPtr callback);
+
+    [DllImport("user32.dll")]
+    private static extern bool KillTimer(IntPtr window, UIntPtr id);
     private static IFrameworkInputPane _fip;
     private static readonly object _motorLock = new object();
     // Motor-off runs on MotorLoop (its own above-normal thread), not a thread-pool timer:
     // under heavy load the pool was starved so "motor off" was delayed by seconds, leaving
     // the motor buzzing continuously. _motorDeadline is a monotonic-clock ms deadline.
-    private static volatile int _motorDeadline;            // 0 = motor off
+    private static long _motorDeadline;                    // guarded by _motorLock
     private static readonly AutoResetEvent _pulseSignal = new AutoResetEvent(false);
     // Work items are enqueue timestamps (ms on a monotonic clock), not vkCodes: a pulse
     // only cares WHEN the tap happened, so stale items can be dropped under load.
-    private static readonly BlockingCollection<long> _work = new BlockingCollection<long>();
+    private static readonly BlockingCollection<long> _work = new BlockingCollection<long>(32);
     private static readonly HashSet<uint> _down = new HashSet<uint>();
     private static readonly System.Diagnostics.Stopwatch _clock = System.Diagnostics.Stopwatch.StartNew();
     // Cached keyboard-visible state so the shell COM Location() call is not made on every
@@ -258,6 +266,9 @@ internal static class KbdHaptic
             return 0;
         }
 
+        AppDomain.CurrentDomain.UnhandledException += (s, e) =>
+            Log("Unhandled exception: " + e.ExceptionObject, true);
+        Application.SetUnhandledExceptionMode(UnhandledExceptionMode.ThrowException);
         LoadOrCreateConfig();
         try { timeBeginPeriod(1); } catch { } // precise short-pulse timing
         SetMotors(0, 0);
@@ -279,7 +290,6 @@ internal static class KbdHaptic
         rot.Start();
 
         AppDomain.CurrentDomain.ProcessExit += (s, e) => SetMotors(0, 0);
-        AppDomain.CurrentDomain.UnhandledException += (s, e) => SetMotors(0, 0);
 
         // Keyboard hook on its own above-normal thread with its own message loop, so the
         // WinForms UI pump cannot starve it under load (which dropped/delayed taps).
@@ -292,7 +302,6 @@ internal static class KbdHaptic
         Application.SetCompatibleTextRenderingDefault(false);
         Application.Run(new TrayContext());
 
-        if (_hook != IntPtr.Zero) UnhookWindowsHookEx(_hook);
         SetMotors(0, 0);
         return 0;
     }
@@ -302,14 +311,47 @@ internal static class KbdHaptic
     private static void HookThread()
     {
         _proc = HookCallback;
-        _hook = SetWindowsHookEx(WH_KEYBOARD_LL, _proc, GetModuleHandle(null), 0);
-        if (_hook == IntPtr.Zero) { Log("SetWindowsHookEx failed err=" + Marshal.GetLastWin32Error()); return; }
-        MSG msg;
-        while (GetMessage(out msg, IntPtr.Zero, 0, 0) > 0)
+        RefreshKeyboardHook();
+        UIntPtr timer = SetTimer(IntPtr.Zero, UIntPtr.Zero, HookRefreshMs, IntPtr.Zero);
+        if (timer == UIntPtr.Zero) Log("Keyboard hook timer failed err=" + Marshal.GetLastWin32Error(), true);
+        try
         {
-            TranslateMessage(ref msg);
-            DispatchMessage(ref msg);
+            MSG msg;
+            int result;
+            while ((result = GetMessage(out msg, IntPtr.Zero, 0, 0)) > 0)
+            {
+                if (msg.message == WM_TIMER && msg.hwnd == IntPtr.Zero && msg.wParam.ToInt64() == (long)timer.ToUInt64())
+                {
+                    // Windows can silently remove a timed-out hook. Reinstall after
+                    // a quiet interval, retaining the existing hook if the new call fails.
+                    if (_clock.ElapsedMilliseconds - _lastHookActivity >= HookRefreshMs)
+                        RefreshKeyboardHook();
+                    continue;
+                }
+                TranslateMessage(ref msg);
+                DispatchMessage(ref msg);
+            }
+            if (result < 0) Log("Keyboard hook message loop failed err=" + Marshal.GetLastWin32Error(), true);
         }
+        finally
+        {
+            if (timer != UIntPtr.Zero) KillTimer(IntPtr.Zero, timer);
+            if (_hook != IntPtr.Zero) UnhookWindowsHookEx(_hook);
+        }
+    }
+
+    private static void RefreshKeyboardHook()
+    {
+        IntPtr next = SetWindowsHookEx(WH_KEYBOARD_LL, _proc, GetModuleHandle(null), 0);
+        if (next == IntPtr.Zero)
+        {
+            Log("SetWindowsHookEx failed err=" + Marshal.GetLastWin32Error(), true);
+            return;
+        }
+        if (_hook != IntPtr.Zero) UnhookWindowsHookEx(_hook);
+        _hook = next;
+        _down.Clear();
+        _lastHookActivity = _clock.ElapsedMilliseconds;
     }
 
     // Motor-off timer on a dedicated above-normal thread, driven by the monotonic clock
@@ -319,14 +361,21 @@ internal static class KbdHaptic
     {
         while (true)
         {
-            _pulseSignal.WaitOne(100);
-            int dl;
-            while ((dl = _motorDeadline) != 0)
+            int delay = Timeout.Infinite;
+            lock (_motorLock)
             {
-                int now = (int)_clock.ElapsedMilliseconds;
-                if (now >= dl) { SetMotors(0, 0); _motorDeadline = 0; if (_debug) Log("motor off"); break; }
-                Thread.Sleep(Math.Min(dl - now, 8));
+                if (_motorDeadline != 0)
+                {
+                    long remaining = _motorDeadline - _clock.ElapsedMilliseconds;
+                    if (remaining <= 0)
+                    {
+                        SetMotors(0, 0);
+                        _motorDeadline = 0;
+                    }
+                    else delay = (int)remaining;
+                }
             }
+            _pulseSignal.WaitOne(delay);
         }
     }
 
@@ -340,6 +389,7 @@ internal static class KbdHaptic
     {
         if (nCode >= 0)
         {
+            _lastHookActivity = _clock.ElapsedMilliseconds;
             int m = wParam.ToInt32();
             try
             {
@@ -349,7 +399,7 @@ internal static class KbdHaptic
                     bool injected = (k.flags & LLKHF_INJECTED) != 0;
                     bool firstPress = _down.Add(k.vkCode);
                     if (_enabled && firstPress && (!_injectedOnly || injected))
-                        _work.Add(_clock.ElapsedMilliseconds);
+                        _work.TryAdd(_clock.ElapsedMilliseconds, 0);
                 }
                 else if (m == WM_KEYUP || m == WM_SYSKEYUP)
                 {
@@ -364,9 +414,6 @@ internal static class KbdHaptic
 
     private static void WorkLoop()
     {
-        try { _fip = (IFrameworkInputPane)new FrameworkInputPane(); }
-        catch (Exception ex) { Log("FrameworkInputPane create failed: " + ex.Message); return; }
-
         foreach (var t0 in _work.GetConsumingEnumerable())
         {
             try
@@ -379,7 +426,7 @@ internal static class KbdHaptic
 
                 bool visible = KeyboardVisibleCached();
                 if (_debug) Log("pulse age=" + age + " kbdVisible=" + visible);
-                if (visible) Pulse();
+                if (_enabled && visible && _clock.ElapsedMilliseconds - t0 <= StalePulseMs) Pulse();
             }
             catch (Exception ex) { Log("work error: " + ex.Message); }
         }
@@ -394,9 +441,22 @@ internal static class KbdHaptic
         long now = _clock.ElapsedMilliseconds;
         if (now - _visTick > 100)
         {
-            try { RECT r; _fip.Location(out r); _visCached = !(r.left == 0 && r.top == 0 && r.right == 0 && r.bottom == 0); }
-            catch { /* keep last cached value */ }
-            _visTick = now;
+            try
+            {
+                if (_fip == null) _fip = (IFrameworkInputPane)new FrameworkInputPane();
+                RECT r;
+                _fip.Location(out r);
+                _visCached = !(r.left == 0 && r.top == 0 && r.right == 0 && r.bottom == 0);
+                _visTick = _clock.ElapsedMilliseconds;
+            }
+            catch (COMException ex)
+            {
+                _fip = null;
+                _visCached = false;
+                // Retry a disconnected or unavailable shell interface after one second.
+                _visTick = _clock.ElapsedMilliseconds + 900;
+                if (_debug) Log("Keyboard visibility COM error: " + ex);
+            }
         }
         return _visCached;
     }
@@ -406,11 +466,11 @@ internal static class KbdHaptic
     {
         ushort right = (ushort)(Clamp(_clickIntensity, 0, 100) * 65535 / 100);
         ushort left = (ushort)(Clamp(_bassIntensity, 0, 100) * 65535 / 100);
-        SetMotors(left, right);
-        // Hand the motor-off deadline to MotorLoop. Floor at 12ms: a 1-2ms pulse is both
-        // below the ERM motor's feel threshold and shorter than scheduler jitter, so it
-        // fired inconsistently (every other tap felt nothing). Hard-capped at 60ms.
-        _motorDeadline = (int)_clock.ElapsedMilliseconds + Clamp(_pulseMs, 12, 60);
+        lock (_motorLock)
+        {
+            SetMotors(left, right);
+            _motorDeadline = _clock.ElapsedMilliseconds + Clamp(_pulseMs, 12, 60);
+        }
         _pulseSignal.Set();
     }
 
@@ -712,10 +772,10 @@ internal static class KbdHaptic
         catch { }
     }
 
-    private static void Log(string msg)
+    private static void Log(string msg, bool always = false)
     {
-        if (!_debug) return;
-        try { File.AppendAllText(_logPath, DateTime.Now.ToString("HH:mm:ss.fff") + " " + msg + "\r\n"); } catch { }
+        if (!always && !_debug) return;
+        try { File.AppendAllText(_logPath, DateTime.Now.ToString("yyyy-MM-dd HH:mm:ss.fff") + " " + msg + "\r\n"); } catch { }
     }
 
     // ---- live accessors for the UI ----
